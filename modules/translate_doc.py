@@ -2,7 +2,6 @@ import os, sys
 from pathlib import Path
 from docx import Document
 from pptx import Presentation
-from deep_translator import GoogleTranslator
 from tqdm import tqdm
 try:
     import win32com.client
@@ -10,21 +9,25 @@ try:
 except ImportError:
     HAS_WORD = False
 
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-if project_root not in sys.path:
-    sys.path.append(project_root)
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+backend_dir = os.path.join(repo_root, "App", "backend")
+for p in (repo_root, backend_dir):
+    if p not in sys.path:
+        sys.path.append(p)
+
+from services.translation import (
+    _apply_translation_to_paragraph,
+    _build_batches,
+    _MAX_CHARS_PER_REQUEST,
+    _needs_translation,
+    _translate_batch_sync,
+    translate_text as _service_translate_text,
+)
+
 
 def translate_text(text, target_lang="en"):
     """Translate text to target language."""
-    if not text or not text.strip():
-        return text or ""
-
-    try:
-        translated = GoogleTranslator(source="vi", target=target_lang).translate(text)
-        return translated if translated is not None else text
-    except Exception as e:
-        print(f"Translation error: {text[:30]}... -> {e}")
-        return text
+    return _service_translate_text(text, target_lang=target_lang, source_lang="vi")
 
 def convert_doc_to_docx(input_path: Path) -> Path:
     """Convert .doc file to .docx using Microsoft Word."""
@@ -45,28 +48,42 @@ def convert_doc_to_docx(input_path: Path) -> Path:
 def translate_paragraph(paragraph):
     """Translate a single paragraph while preserving formatting."""
     text = paragraph.text.strip()
-    if not text:
+    if not _needs_translation(text):
         return
 
     translated = translate_text(text)
     if translated is None:
         translated = text
+    _apply_translation_to_paragraph(paragraph, translated)
 
-    if not paragraph.runs:
-        if hasattr(paragraph, "add_run"):
-            # docx style
-            try:
-                paragraph.add_run(translated)
-            except TypeError:
-                # pptx style
-                paragraph.add_run().text = translated
+
+def _translate_paragraphs_batched_sync(paragraphs, target_lang="en"):
+    """Collect, deduplicate, and batch-translate paragraphs synchronously."""
+    items = []
+    unique_texts = []
+    seen = set()
+
+    for paragraph in paragraphs:
+        text = paragraph.text.strip()
+        if _needs_translation(text):
+            items.append((paragraph, text))
+            if text not in seen:
+                seen.add(text)
+                unique_texts.append(text)
+
+    if not items:
         return
 
-    # Clear existing runs but keep structure
-    for run in paragraph.runs:
-        run.text = ""
+    translations = {}
+    for text in [t for t in unique_texts if len(t) > _MAX_CHARS_PER_REQUEST]:
+        translations[text] = translate_text(text, target_lang=target_lang)
 
-    paragraph.runs[0].text = translated
+    for batch in _build_batches([t for t in unique_texts if len(t) <= _MAX_CHARS_PER_REQUEST]):
+        translations.update(_translate_batch_sync(batch, target_lang=target_lang, source_lang="vi"))
+
+    for paragraph, text in items:
+        _apply_translation_to_paragraph(paragraph, translations.get(text, text))
+
 
 def translate_full_presentation(input_path: Path, output_path: Path):
     """Translate an entire PowerPoint presentation."""
@@ -82,22 +99,22 @@ def translate_full_presentation(input_path: Path, output_path: Path):
         print(f"Cannot open presentation: {e}")
         return
 
-    # Iterate through slides
     print(f"Translating {len(prs.slides)} slides...")
+    paragraphs = []
     for slide in prs.slides:
         for shape in slide.shapes:
             if shape.has_text_frame:
-                for paragraph in shape.text_frame.paragraphs:
-                    translate_paragraph(paragraph)
-            
+                paragraphs.extend(shape.text_frame.paragraphs)
             if shape.has_table:
                 for row in shape.table.rows:
                     for cell in row.cells:
-                        for paragraph in cell.text_frame.paragraphs:
-                            translate_paragraph(paragraph)
+                        paragraphs.extend(cell.text_frame.paragraphs)
+
+    _translate_paragraphs_batched_sync(paragraphs)
 
     prs.save(str(output_path))
     print(f"Saved translated file: {output_path}")
+
 
 def translate_full_document(input_path: Path, output_path: Path):
     """Translate an entire Word document."""
@@ -113,18 +130,14 @@ def translate_full_document(input_path: Path, output_path: Path):
         print(f"Cannot open document: {e}")
         return
 
-    # Translate body paragraphs
-    print(f"Translating {len(doc.paragraphs)} paragraphs...")
-    for paragraph in doc.paragraphs:
-        translate_paragraph(paragraph)
-
-    # Translate tables
-    print(f"Translating {len(doc.tables)} tables...")
+    print(f"Translating {len(doc.paragraphs)} paragraphs and {len(doc.tables)} tables...")
+    paragraphs = list(doc.paragraphs)
     for table in doc.tables:
         for row in table.rows:
             for cell in row.cells:
-                for paragraph in cell.paragraphs:
-                    translate_paragraph(paragraph)
+                paragraphs.extend(cell.paragraphs)
+
+    _translate_paragraphs_batched_sync(paragraphs)
 
     doc.save(str(output_path))
     print(f"Saved translated file: {output_path}")
